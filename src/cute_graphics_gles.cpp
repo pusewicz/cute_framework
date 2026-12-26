@@ -442,6 +442,7 @@ static struct
 	} attrib_shadow[64];
 	GLuint bound_array_buffer;
 	GLuint bound_element_buffer;
+	GLuint bound_program;
 } g_ctx = { };
 
 static inline void s_bind_array_buffer(GLuint id)
@@ -918,6 +919,7 @@ void cf_gles_attach(SDL_Window* window)
 	g_ctx.mesh = NULL;
 	g_ctx.material = NULL;
 	g_ctx.canvas = NULL;
+	g_ctx.bound_program = 0;
 	g_ctx.enabled_vertex_attrib_mask = 0;
 	g_ctx.has_filter_override = false;
 	glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &g_ctx.max_combined_texture_units);
@@ -2471,6 +2473,7 @@ void cf_gles_apply_shader(CF_Shader shader_handle, CF_Material material_handle)
 	CF_POLL_OPENGL_ERROR();
 
 	glUseProgram(shader->program);
+	g_ctx.bound_program = shader->program;
 
 	// Uniforms.
 	s_upload_uniforms(&shader->vs, &material->vs, &material->block_arena);
@@ -3358,9 +3361,7 @@ void cf_gles_apply_vs_storage_buffers(CF_StorageBuffer* buffers, int count)
 // from GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS - 1.
 static void s_apply_storage_textures()
 {
-	GLint program_i = 0;
-	glGetIntegerv(GL_CURRENT_PROGRAM, &program_i);
-	GLuint program = (GLuint)program_i;
+	GLuint program = g_ctx.bound_program;
 	if (!program) return;
 	static const char* vs_names[4] = { "u_vs_storage_0", "u_vs_storage_1", "u_vs_storage_2", "u_vs_storage_3" };
 	static const char* fs_names[4] = { "u_fs_storage_0", "u_fs_storage_1", "u_fs_storage_2", "u_fs_storage_3" };
