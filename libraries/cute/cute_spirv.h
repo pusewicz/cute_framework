@@ -134,6 +134,9 @@
 		                  plus a texture_2d load side (reflection.wgsl_splits). Atomics,
 		                  shared memory, out/inout parameters, overloads, fall-through
 		                  switches and std140/std430 layouts are all carried across.
+		1.12 (12/26/2026) HLSL storage buffers are ByteAddressBuffers, matching the raw
+                  views SDL_GPU's D3D12 driver binds. They were structured
+                  buffers, which read garbage through a raw view.
 */
 #ifndef CUTE_SPIRV_H
 #define CUTE_SPIRV_H
@@ -6465,6 +6468,8 @@ static void cspv_tp_expr_to(cspv_tp* g, cspv_expr* e, cspv_type* want, int prec)
 static void cspv_tp_expr_node(cspv_tp* g, cspv_expr* e, int prec);
 static void cspv_tp_stmt(cspv_tp* g, cspv_stmt* s);
 static void cspv_hlsl_call(cspv_tp* g, cspv_expr* e);
+static bool cspv_hlsl_buffer_write(cspv_tp* g, cspv_expr* e);
+static void cspv_hlsl_buffer_name(cspv_ctx* ctx, cspv_decl* d);
 static void cspv_msl_call(cspv_tp* g, cspv_expr* e);
 
 // Print `e` converted to `want`'s element kind where ES requires an explicit
@@ -7025,6 +7030,18 @@ static void cspv_tp_expr_node(cspv_tp* g, cspv_expr* e, int prec)
 				break;
 			}
 		}
+		if (g->hlsl) {
+			cspv_decl* bd = cspv_es_buffer_array(g->ctx, e->u.index.base, g->shadows);
+			if (bd) {
+				// Storage buffers are raw in HLSL; elements load through the buffer's cf_ld_ function.
+				sappend(g->ctx->tp_out, "cf_ld_");
+				cspv_hlsl_buffer_name(g->ctx, bd);
+				spush(g->ctx->tp_out, '(');
+				cspv_tp_expr(g, e->u.index.index, 2);
+				spush(g->ctx->tp_out, ')');
+				break;
+			}
+		}
 		// HLSL: `m[i]` subscripts ROWS, GLSL subscripts COLUMNS -- printed verbatim, every
 		// indexed matrix read comes back transposed (mul() was fine, so a shader that only
 		// ever multiplied never noticed; one that indexed read garbage). transpose() flips
@@ -7121,6 +7138,7 @@ static void cspv_tp_expr_node(cspv_tp* g, cspv_expr* e, int prec)
 	case CSPV_E_UNARY: {
 		int op = e->u.un.op;
 		if (op == CSPV_P_INC || op == CSPV_P_DEC) {
+			if (g->hlsl && cspv_hlsl_buffer_write(g, e)) break;
 			int myprec = e->u.un.postfix ? 15 : 14;
 			bool paren = myprec < prec;
 			if (paren) spush(g->ctx->tp_out, '(');
@@ -7146,6 +7164,7 @@ static void cspv_tp_expr_node(cspv_tp* g, cspv_expr* e, int prec)
 
 	case CSPV_E_BINARY: {
 		int op = e->u.bin.op;
+		if (g->hlsl && cspv_tp_is_assign_op(op) && cspv_hlsl_buffer_write(g, e)) break;
 		cspv_expr* l = e->u.bin.l;
 		cspv_expr* r = e->u.bin.r;
 		int myprec = cspv_tp_prec(op);
@@ -8178,9 +8197,206 @@ static void cspv_emit_glsl300(cspv_ctx* ctx)
 // class), and stage IO wrappers (statics bridged by a synthesized main).
 //
 // Layout discipline: cbuffer members carry explicit packoffsets computed from
-// the same std140 walk the SPIR-V path uses, and structs referenced by
-// storage buffers gain explicit padding fields so HLSL's tightly-packed
-// structured-buffer rules land every member on its std430 offset.
+// the same std140 walk the SPIR-V path uses. Storage buffers are
+// (RW)ByteAddressBuffers, because SDL_GPU's D3D12 driver binds raw views
+// (R32_TYPELESS, no stride) that a StructuredBuffer reads as garbage; element
+// loads and stores address each member at its std430 byte offset.
+
+static void cspv_hlsl_buffer_name(cspv_ctx* ctx, cspv_decl* d)
+{
+	if (d->instance_name) sfmt_append(ctx->tp_out, "%s_", d->instance_name);
+	sappend(ctx->tp_out, d->member_names[0]);
+}
+
+// Walks a storage-buffer lvalue from its element outward, accumulating the static byte offset
+// into *off and, with `g`, printing the dynamic terms (`(uint)(i) * S + (uint)(j) * 4 ...`).
+// A trailing multi-component swizzle comes back in *swizzle. Returns the type at `e`.
+static cspv_type* cspv_hlsl_buffer_path(cspv_ctx* ctx, cspv_tp* g, cspv_expr* e, cspv_expr* root, cspv_decl* d, int* off, const char** swizzle)
+{
+	cspv_type* t = NULL;
+	int stride = 4;
+	if (e == root) {
+		t = d->member_types[0]->elem;
+		stride = cspv_es_words(ctx, t, e->line, NULL) * 4;
+	} else {
+		cspv_type* bt = cspv_hlsl_buffer_path(ctx, g, e->kind == CSPV_E_MEMBER ? e->u.member.base : e->u.index.base, root, d, off, swizzle);
+		if (e->kind == CSPV_E_MEMBER && bt->kind == CSPV_T_STRUCT) {
+			int fi = cspv_es_field_index(bt, e->u.member.member);
+			if (fi < 0) cspv_errorf(ctx, e->line, "unknown field '%s'", e->u.member.member);
+			*off += cspv_es_field_offset(ctx, bt, fi, e->line) * 4;
+			return bt->field_types[fi];
+		}
+		if (*swizzle || bt->kind != CSPV_T_VEC) {
+			cspv_errorf(ctx, e->line, "this storage-buffer write target is not supported in HLSL output");
+		}
+		if (e->kind == CSPV_E_MEMBER) {
+			int n = (int)strlen(e->u.member.member);
+			if (n == 1) {
+				*off += cspv_es_swizzle_index(e->u.member.member[0]) * 4;
+				return bt->elem;
+			}
+			*swizzle = e->u.member.member;
+			return cspv_vec_type(ctx, bt->elem, n);
+		}
+		t = bt->elem;
+	}
+	if (g) {
+		if (e != root) sappend(ctx->tp_out, " + ");
+		sappend(ctx->tp_out, "(uint)(");
+		cspv_tp_expr(g, e->u.index.index, 0);
+		sfmt_append(ctx->tp_out, ") * %d", stride);
+	}
+	return t;
+}
+
+// The bit cast from a raw uint load back to `t`'s element type.
+static const char* cspv_hlsl_from_uint(cspv_type* t)
+{
+	cspv_type_kind k = cspv_elem_type(t)->kind;
+	return k == CSPV_T_FLOAT ? "asfloat" : k == CSPV_T_INT ? "asint" : "";
+}
+
+static const char* cspv_hlsl_raw_suffix(cspv_type* t)
+{
+	static const char* suffix[5] = { "", "", "2", "3", "4" };
+	return suffix[cspv_num_components(t)];
+}
+
+// Prints an assignment (plain, compound, ++/--) into a storage buffer as a raw store of exactly
+// the words it names, yielding the stored value. False when `e` writes something else.
+static bool cspv_hlsl_buffer_write(cspv_tp* g, cspv_expr* e)
+{
+	cspv_ctx* ctx = g->ctx;
+	bool unary = e->kind == CSPV_E_UNARY;
+	int op = unary ? e->u.un.op : e->u.bin.op;
+	cspv_expr* lval = unary ? e->u.un.e : e->u.bin.l;
+	cspv_decl* d = NULL;
+	cspv_expr* root = cspv_es_buffer_root(ctx, lval, g->shadows, &d);
+	if (!root) return false;
+
+	if (lval == root && d->member_types[0]->elem->kind == CSPV_T_STRUCT) {
+		sappend(ctx->tp_out, "cf_st_");
+		cspv_hlsl_buffer_name(ctx, d);
+		spush(ctx->tp_out, '(');
+		cspv_tp_expr(g, root->u.index.index, 2);
+		sappend(ctx->tp_out, ", ");
+		cspv_tp_expr(g, e->u.bin.r, 2);
+		spush(ctx->tp_out, ')');
+		return true;
+	}
+
+	int off = 0;
+	const char* swizzle = NULL;
+	cspv_type* t = cspv_hlsl_buffer_path(ctx, NULL, lval, root, d, &off, &swizzle);
+	// A postfix step yields the value from before the store.
+	bool postfix = unary && e->u.un.postfix;
+	if (postfix) spush(ctx->tp_out, '(');
+	sfmt_append(ctx->tp_out, "%s(%s(", cspv_hlsl_from_uint(t), swizzle ? "cf_store_each" : "cf_store");
+	cspv_hlsl_buffer_name(ctx, d);
+	sappend(ctx->tp_out, ", ");
+	int ignored = 0;
+	const char* ignored_swizzle = NULL;
+	cspv_hlsl_buffer_path(ctx, g, lval, root, d, &ignored, &ignored_swizzle);
+	if (off) sfmt_append(ctx->tp_out, " + %d", off);
+	if (swizzle) {
+		int n = (int)strlen(swizzle);
+		sfmt_append(ctx->tp_out, " + uint%d(", n);
+		for (int i = 0; i < n; i++) sfmt_append(ctx->tp_out, i ? ", %d" : "%d", cspv_es_swizzle_index(swizzle[i]) * 4);
+		spush(ctx->tp_out, ')');
+	}
+	sfmt_append(ctx->tp_out, ", asuint((%s)(", cspv_tp_type_name(g, t));
+	if (op == '=') {
+		cspv_tp_expr(g, e->u.bin.r, 0);
+	} else {
+		// `l op= r` stores `l op r`, printed as the plain operator so matrix products and mixed
+		// element kinds keep their usual handling.
+		cspv_expr one;
+		memset(&one, 0, sizeof(one));
+		one.kind = CSPV_E_INT_LIT;
+		one.line = e->line;
+		one.u.ival = 1;
+		cspv_expr value;
+		memset(&value, 0, sizeof(value));
+		value.kind = CSPV_E_BINARY;
+		value.line = e->line;
+		value.rtype = t;
+		value.u.bin.l = lval;
+		value.u.bin.r = unary ? &one : e->u.bin.r;
+		switch (op) {
+		case CSPV_P_INC: case CSPV_P_ADD_ASSIGN: value.u.bin.op = '+'; break;
+		case CSPV_P_DEC: case CSPV_P_SUB_ASSIGN: value.u.bin.op = '-'; break;
+		case CSPV_P_MUL_ASSIGN: value.u.bin.op = '*'; break;
+		case CSPV_P_DIV_ASSIGN: value.u.bin.op = '/'; break;
+		case CSPV_P_MOD_ASSIGN: value.u.bin.op = '%'; break;
+		case CSPV_P_AND_ASSIGN: value.u.bin.op = '&'; break;
+		case CSPV_P_OR_ASSIGN: value.u.bin.op = '|'; break;
+		case CSPV_P_XOR_ASSIGN: value.u.bin.op = '^'; break;
+		case CSPV_P_SHL_ASSIGN: value.u.bin.op = CSPV_P_SHL; break;
+		default: value.u.bin.op = CSPV_P_SHR; break;
+		}
+		cspv_tp_expr(g, &value, 0);
+	}
+	sappend(ctx->tp_out, "))))");
+	if (postfix) sappend(ctx->tp_out, op == CSPV_P_INC ? " - 1)" : " + 1)");
+	return true;
+}
+
+// Opens an Interlocked call on `dst`: a method taking a byte address on a storage buffer, an
+// intrinsic taking the lvalue on shared memory. The caller prints the remaining arguments.
+static void cspv_hlsl_interlocked(cspv_tp* g, const char* fn, cspv_expr* dst)
+{
+	cspv_ctx* ctx = g->ctx;
+	cspv_decl* d = NULL;
+	cspv_expr* root = cspv_es_buffer_root(ctx, dst, g->shadows, &d);
+	if (!root) {
+		sfmt_append(ctx->tp_out, "%s(", fn);
+		cspv_tp_expr(g, dst, 2);
+		return;
+	}
+	cspv_hlsl_buffer_name(ctx, d);
+	sfmt_append(ctx->tp_out, ".%s(", fn);
+	int off = 0;
+	const char* swizzle = NULL;
+	cspv_hlsl_buffer_path(ctx, g, dst, root, d, &off, &swizzle);
+	if (off) sfmt_append(ctx->tp_out, " + %d", off);
+}
+
+// The buffer declaration, its length, and the loader (and, for a struct, storer) of one element.
+static void cspv_hlsl_buffer(cspv_tp* g, cspv_decl* d)
+{
+	cspv_ctx* ctx = g->ctx;
+	cspv_type* elem = d->member_types[0]->elem;
+	bool is_struct = elem->kind == CSPV_T_STRUCT;
+	const char* tn = is_struct ? elem->name : cspv_hlsl_type_name(elem);
+	int stride = cspv_es_words(ctx, elem, d->line, NULL) * 4;
+	char res[256];
+	if (d->instance_name) snprintf(res, sizeof(res), "%s_%s", d->instance_name, d->member_names[0]);
+	else snprintf(res, sizeof(res), "%s", d->member_names[0]);
+
+	sfmt_append(ctx->tp_out, "%sByteAddressBuffer %s : register(%c%d, space%d);\n",
+		d->readonly ? "" : "RW", res, d->readonly ? 't' : 'u', d->binding, d->set);
+	sfmt_append(ctx->tp_out, "uint %s_len() { uint b; %s.GetDimensions(b); return b / %d; }\n", res, res, stride);
+	if (!is_struct) {
+		sfmt_append(ctx->tp_out, "%s cf_ld_%s(uint i) { return %s(%s.Load%s(i * %d)); }\n",
+			tn, res, cspv_hlsl_from_uint(elem), res, cspv_hlsl_raw_suffix(elem), stride);
+		return;
+	}
+	sfmt_append(ctx->tp_out, "%s cf_ld_%s(uint i) { uint a = i * %d; %s v; ", tn, res, stride, tn);
+	for (int i = 0; i < (int)asize(elem->field_types); i++) {
+		cspv_type* ft = elem->field_types[i];
+		sfmt_append(ctx->tp_out, "v.%s = %s(%s.Load%s(a + %d)); ", elem->field_names[i],
+			cspv_hlsl_from_uint(ft), res, cspv_hlsl_raw_suffix(ft), cspv_es_field_offset(ctx, elem, i, d->line) * 4);
+	}
+	sappend(ctx->tp_out, "return v; }\n");
+	if (d->readonly) return;
+	sfmt_append(ctx->tp_out, "%s cf_st_%s(uint i, %s v) { uint a = i * %d; ", tn, res, tn, stride);
+	for (int i = 0; i < (int)asize(elem->field_types); i++) {
+		cspv_type* ft = elem->field_types[i];
+		sfmt_append(ctx->tp_out, "%s.Store%s(a + %d, asuint(v.%s)); ", res, cspv_hlsl_raw_suffix(ft),
+			cspv_es_field_offset(ctx, elem, i, d->line) * 4, elem->field_names[i]);
+	}
+	sappend(ctx->tp_out, "return v; }\n");
+}
 
 // HLSL element type behind an image2D's SPIR-V format enum (cspv_type.cols).
 static const char* cspv_hlsl_image_elem(int format)
@@ -8485,8 +8701,7 @@ static void cspv_hlsl_call(cspv_tp* g, cspv_expr* e)
 	// Atomics (statement position only, enforced by validation).
 	const char* atomic = cspv_hlsl_atomic(name);
 	if (atomic) {
-		sfmt_append(*out, "%s(", atomic);
-		cspv_tp_expr(g, args[0], 2);
+		cspv_hlsl_interlocked(g, atomic, args[0]);
 		sappend(*out, ", ");
 		cspv_tp_expr(g, args[1], 2);
 		spush(*out, ')');
@@ -8495,16 +8710,14 @@ static void cspv_hlsl_call(cspv_tp* g, cspv_expr* e)
 	if (!strcmp(name, "atomicExchange")) {
 		cspv_type* t = cspv_tp_rtype(g, args[1]);
 		bool is_int = t && cspv_elem_type(t)->kind == CSPV_T_INT;
-		sappend(*out, "InterlockedExchange(");
-		cspv_tp_expr(g, args[0], 2);
+		cspv_hlsl_interlocked(g, "InterlockedExchange", args[0]);
 		sappend(*out, ", ");
 		cspv_tp_expr(g, args[1], 2);
 		sfmt_append(*out, ", %s)", is_int ? "cf_atomic_scratch_i" : "cf_atomic_scratch_u");
 		return;
 	}
 	if (!strcmp(name, "atomicCompSwap")) {
-		sappend(*out, "InterlockedCompareStore(");
-		cspv_tp_expr(g, args[0], 2);
+		cspv_hlsl_interlocked(g, "InterlockedCompareStore", args[0]);
 		sappend(*out, ", ");
 		cspv_tp_expr(g, args[1], 2);
 		sappend(*out, ", ");
@@ -8536,6 +8749,19 @@ static void cspv_hlsl_call(cspv_tp* g, cspv_expr* e)
 // before any printing so an errorf cannot leak printer state.
 static void cspv_hlsl_validate_expr(cspv_ctx* ctx, cspv_expr* e, bool stmt_root);
 
+// True when every overload `name` could resolve to takes argument `arg` as out/inout.
+static bool cspv_hlsl_is_out_arg(cspv_ctx* ctx, const char* name, int argc, int arg)
+{
+	bool out = false;
+	for (int i = 0; i < (int)asize(ctx->decls); i++) {
+		cspv_decl* d = ctx->decls + i;
+		if (d->kind != CSPV_D_FUNC || d->name != name || d->num_params != argc) continue;
+		if (d->params[arg].qual != 1 && d->params[arg].qual != 2) return false;
+		out = true;
+	}
+	return out;
+}
+
 static void cspv_hlsl_validate_expr_children(cspv_ctx* ctx, cspv_expr* e)
 {
 	switch (e->kind) {
@@ -8560,8 +8786,24 @@ static void cspv_hlsl_validate_expr(cspv_ctx* ctx, cspv_expr* e, bool stmt_root)
 	if (e->kind == CSPV_E_REF && !strcmp(e->u.name, "gl_NumWorkGroups")) {
 		cspv_errorf(ctx, e->line, "gl_NumWorkGroups is not supported in HLSL output");
 	}
+	cspv_expr* lval = NULL;
+	if (e->kind == CSPV_E_BINARY && cspv_tp_is_assign_op(e->u.bin.op)) lval = e->u.bin.l;
+	else if (e->kind == CSPV_E_UNARY && (e->u.un.op == CSPV_P_INC || e->u.un.op == CSPV_P_DEC)) lval = e->u.un.e;
+	cspv_decl* bd = NULL;
+	cspv_expr* root = lval ? cspv_es_buffer_root(ctx, lval, NULL, &bd) : NULL;
+	if (root) {
+		int off = 0;
+		const char* swizzle = NULL;
+		cspv_hlsl_buffer_path(ctx, NULL, lval, root, bd, &off, &swizzle);
+	}
 	if (e->kind == CSPV_E_CALL) {
 		const char* name = e->u.call.name;
+		int argc = (int)asize(e->u.call.args);
+		for (int i = 0; i < argc; i++) {
+			if (cspv_es_buffer_root(ctx, e->u.call.args[i], NULL, &bd) && cspv_hlsl_is_out_arg(ctx, name, argc, i)) {
+				cspv_errorf(ctx, e->line, "storage-buffer elements cannot be out/inout arguments in HLSL output; pass a local to '%s' and store it", name);
+			}
+		}
 		cspv_type* t = cspv_lookup_type(ctx, name);
 		if (t && t->kind == CSPV_T_STRUCT) {
 			// Struct constructors print as cf_make_<name> factory calls; the
@@ -8622,13 +8864,6 @@ static void cspv_hlsl_validate_stmt(cspv_ctx* ctx, cspv_stmt* s)
 	}
 }
 
-// Natural (tightly packed) HLSL size of a structured-buffer member type.
-static int cspv_hlsl_natural_size(cspv_type* t)
-{
-	if (t->kind == CSPV_T_VEC) return t->cols * 4;
-	return 4; // Scalars (buffer-block struct fields are scalars or vectors only).
-}
-
 // GLSL struct constructors have no HLSL/MSL equivalent: emit a factory per
 // struct (skipped when a field is an array; validation rejects those ctors).
 static void cspv_tp_struct_factory(cspv_tp* g, cspv_type* t)
@@ -8655,43 +8890,14 @@ static void cspv_tp_struct_factory(cspv_tp* g, cspv_type* t)
 	sappend(ctx->tp_out, "return s_; }\n");
 }
 
-// Emit a struct definition. Buffer structs gain explicit padding so HLSL's
-// tight structured-buffer packing lands each member on its std430 offset.
-static void cspv_hlsl_struct(cspv_tp* g, cspv_type* t, bool buffer_layout)
+static void cspv_hlsl_struct(cspv_tp* g, cspv_type* t)
 {
 	cspv_ctx* ctx = g->ctx;
 	sfmt_append(ctx->tp_out, "struct %s\n{\n", t->name);
-	int natural = 0;
-	int pad_index = 0;
 	for (int i = 0; i < (int)asize(t->field_types); i++) {
-		cspv_type* ft = t->field_types[i];
-		if (buffer_layout) {
-			int align = 0, size = 0;
-			cspv_std430_layout(ctx, ft, 0, &align, &size);
-			int target = (natural + align - 1) / align * align;
-			while (natural < target) {
-				int gap = (target - natural) / 4;
-				int n = gap > 4 ? 4 : gap;
-				if (n == 1) sfmt_append(ctx->tp_out, "\tfloat cf_pad%d;\n", pad_index++);
-				else sfmt_append(ctx->tp_out, "\tfloat%d cf_pad%d;\n", n, pad_index++);
-				natural += n * 4;
-			}
-			natural += cspv_hlsl_natural_size(ft);
-		}
 		spush(ctx->tp_out, '\t');
-		cspv_tp_var(g, ft, t->field_names[i]);
+		cspv_tp_var(g, t->field_types[i], t->field_names[i]);
 		sappend(ctx->tp_out, ";\n");
-	}
-	if (buffer_layout) {
-		int align = 0, size = 0;
-		cspv_std430_layout(ctx, t, 0, &align, &size);
-		while (natural < size) {
-			int gap = (size - natural) / 4;
-			int n = gap > 4 ? 4 : gap;
-			if (n == 1) sfmt_append(ctx->tp_out, "\tfloat cf_pad%d;\n", pad_index++);
-			else sfmt_append(ctx->tp_out, "\tfloat%d cf_pad%d;\n", n, pad_index++);
-			natural += n * 4;
-		}
 	}
 	sappend(ctx->tp_out, "};\n");
 }
@@ -8750,20 +8956,6 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 		}
 	}
 
-	// Struct types referenced by storage buffers use std430-padded layouts.
-	CK_DYNA cspv_type** buffer_structs = NULL;
-	for (int i = 0; i < (int)asize(ctx->decls); i++) {
-		cspv_decl* d = ctx->decls + i;
-		if (d->kind != CSPV_D_BLOCK || !d->is_buffer) continue;
-		cspv_type* elem = d->member_types[0]->elem;
-		if (elem->kind != CSPV_T_STRUCT) continue;
-		bool seen = false;
-		for (int j = 0; j < (int)asize(buffer_structs); j++) {
-			if (buffer_structs[j] == elem) { seen = true; break; }
-		}
-		if (!seen) apush(buffer_structs, elem);
-	}
-
 	cspv_tp gg;
 	memset(&gg, 0, sizeof(gg));
 	gg.ctx = ctx;
@@ -8799,6 +8991,13 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 		"float2 cf_unpackUnorm2x16(uint u) { return float2(u & 0xFFFFu, u >> 16) / 65535.0; }\n"
 		"uint cf_packSnorm2x16(float2 v) { int2 p = (int2)round(clamp(v, -1.0, 1.0) * 32767.0); return (uint)(p.x & 0xFFFF) | ((uint)(p.y & 0xFFFF) << 16); }\n"
 		"float2 cf_unpackSnorm2x16(uint u) { int2 p = int2(u << 16, u) >> 16; return clamp((float2)p / 32767.0, -1.0, 1.0); }\n"
+		"uint cf_store(RWByteAddressBuffer b, uint a, uint v) { b.Store(a, v); return v; }\n"
+		"uint2 cf_store(RWByteAddressBuffer b, uint a, uint2 v) { b.Store2(a, v); return v; }\n"
+		"uint3 cf_store(RWByteAddressBuffer b, uint a, uint3 v) { b.Store3(a, v); return v; }\n"
+		"uint4 cf_store(RWByteAddressBuffer b, uint a, uint4 v) { b.Store4(a, v); return v; }\n"
+		"uint2 cf_store_each(RWByteAddressBuffer b, uint2 a, uint2 v) { b.Store(a.x, v.x); b.Store(a.y, v.y); return v; }\n"
+		"uint3 cf_store_each(RWByteAddressBuffer b, uint3 a, uint3 v) { b.Store(a.x, v.x); b.Store(a.y, v.y); b.Store(a.z, v.z); return v; }\n"
+		"uint4 cf_store_each(RWByteAddressBuffer b, uint4 a, uint4 v) { b.Store(a.x, v.x); b.Store(a.y, v.y); b.Store(a.z, v.z); b.Store(a.w, v.w); return v; }\n"
 		"static uint cf_atomic_scratch_u; static int cf_atomic_scratch_i;\n");
 
 	// Image-size helpers for the image element types present.
@@ -8839,16 +9038,11 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 	for (int i = 0; i < (int)asize(ctx->decls); i++) {
 		cspv_decl* d = ctx->decls + i;
 		switch (d->kind) {
-		case CSPV_D_STRUCT: {
-			bool buffer_layout = false;
-			for (int j = 0; j < (int)asize(buffer_structs); j++) {
-				if (buffer_structs[j] == d->type) { buffer_layout = true; break; }
-			}
+		case CSPV_D_STRUCT:
 			spush(ctx->tp_out, '\n');
-			cspv_hlsl_struct(g, d->type, buffer_layout);
+			cspv_hlsl_struct(g, d->type);
 			cspv_tp_struct_factory(g, d->type);
 			break;
-		}
 
 		case CSPV_D_GLOBAL:
 			sappend(ctx->tp_out, d->is_const ? "static const " : "static ");
@@ -8869,17 +9063,7 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 
 		case CSPV_D_BLOCK:
 			if (d->is_buffer) {
-				cspv_type* elem = d->member_types[0]->elem;
-				const char* elem_name = cspv_hlsl_type_name(elem);
-				// Named instances collapse to one `inst_member` resource (the
-				// member printer rewrites `inst.member` accesses to match).
-				char resname[128];
-				if (d->instance_name) snprintf(resname, sizeof(resname), "%s_%s", d->instance_name, d->member_names[0]);
-				else snprintf(resname, sizeof(resname), "%s", d->member_names[0]);
-				sfmt_append(ctx->tp_out, "%sStructuredBuffer<%s> %s : register(%c%d, space%d);\n",
-					d->readonly ? "" : "RW", elem_name, resname,
-					d->readonly ? 't' : 'u', d->binding, d->set);
-				sfmt_append(ctx->tp_out, "uint %s_len() { uint c, s; %s.GetDimensions(c, s); return c; }\n", resname, resname);
+				cspv_hlsl_buffer(g, d);
 			} else {
 				// std140 offsets -> explicit packoffsets (HLSL cbuffer packing
 				// diverges from std140 for vec3-after-scalar and similar cases).
@@ -9009,7 +9193,6 @@ static void cspv_emit_hlsl(cspv_ctx* ctx)
 			"}\n");
 	}
 
-	afree(buffer_structs);
 	afree(gg.rename_from);
 	afree(gg.rename_to);
 	afree(gg.shadows);

@@ -60,7 +60,8 @@ void cf_imgui_shutdown()
 void cf_imgui_draw()
 {
 	if (app->gfx_backend_type == CF_BACKEND_TYPE_GLES3) {
-		ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+		ImDrawData* draw_data = ImGui::GetDrawData();
+		if (draw_data->CmdListsCount > 0) ImGui_ImplOpenGL3_RenderDrawData(draw_data);
 #ifdef CF_WEBGPU
 	} else if (app->gfx_backend_type == CF_BACKEND_TYPE_WEBGPU) {
 		cf_webgpu_imgui_draw();

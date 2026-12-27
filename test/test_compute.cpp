@@ -289,6 +289,88 @@ void main() {
 	return true;
 }
 
+TEST_CASE(test_compute_buffer_partial_writes)
+{
+	if (!test_make_app(64, 64)) return true;
+	AppDestroyGuard app_guard;
+	if (cf_query_backend() == CF_BACKEND_TYPE_GLES3) return true;
+	// Every shape of buffer write leaves the words it does not name alone. std430: a at 0, b at 12,
+	// c at 16, d at 24, stride 32.
+	const char* fill = R"(
+struct Item { vec3 a; float b; ivec2 c; uint d; };
+layout (std430, set = 1, binding = 0) buffer Items { Item items[]; } u_items;
+layout (local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+void main() {
+	for (uint i = 0u; i < 4u; ++i) u_items.items[i] = Item(vec3(1.0, 2.0, 3.0), 4.0, ivec2(-5, 6), 7u);
+}
+)";
+	const char* src = R"(
+struct Item { vec3 a; float b; ivec2 c; uint d; };
+layout (std430, set = 1, binding = 0) buffer Items { Item items[]; } u_items;
+layout (local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+void main() {
+	int k = int(gl_GlobalInvocationID.x) + 1;
+	u_items.items[0].b = 40.0;
+	u_items.items[0].a.zx = u_items.items[0].a.xz;
+	u_items.items[0].c[k] = 60;
+	u_items.items[1].a *= 2.0;
+	u_items.items[1].b += 1.0;
+	u_items.items[1].c -= ivec2(1, 2);
+	u_items.items[1].d <<= 2;
+	uint before = u_items.items[2].d++;
+	uint after = ++u_items.items[2].d;
+	u_items.items[2].a = vec3(float(before), float(after), float(u_items.items.length()));
+	u_items.items[2].c.x--;
+	atomicMax(u_items.items[3].c.x, 3);
+	atomicMin(u_items.items[3].c.y, -8);
+	atomicAdd(u_items.items[3].d, 10u);
+	atomicExchange(u_items.items[3].c.y, u_items.items[3].c.y - 1);
+}
+)";
+	const char* unpack = R"(
+struct Item { vec3 a; float b; ivec2 c; uint d; };
+layout (std430, set = 0, binding = 0) readonly buffer Items { Item items[]; } u_items;
+layout (set = 1, binding = 0, rgba32f) uniform writeonly image2D u_out;
+layout (local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+void main() {
+	for (int i = 0; i < 4; ++i) {
+		imageStore(u_out, ivec2(0, i), vec4(u_items.items[i].a, u_items.items[i].b));
+		imageStore(u_out, ivec2(1, i), vec4(vec2(u_items.items[i].c), float(u_items.items[i].d), 0.0));
+	}
+}
+)";
+	CF_ComputeShader cs_fill = cf_make_compute_shader_from_source(fill);
+	CF_ComputeShader cs = cf_make_compute_shader_from_source(src);
+	CF_ComputeShader cs_unpack = cf_make_compute_shader_from_source(unpack);
+	REQUIRE(cs_fill.id && cs.id && cs_unpack.id);
+	CF_StorageBufferParams bp = cf_storage_buffer_defaults(4 * 32);
+	bp.compute_writable = true;
+	CF_StorageBuffer buf = cf_make_storage_buffer(bp);
+	CF_Canvas out = s_make_target(2, 4);
+	CF_Material m = cf_make_material();
+	CF_Texture none = { 0 };
+	s_dispatch_image(cs_fill, m, none, 1, 1, 1, NULL, 0, &buf, 1);
+	s_dispatch_image(cs, m, none, 1, 1, 1, NULL, 0, &buf, 1);
+	s_dispatch_image(cs_unpack, m, cf_canvas_get_target(out), 1, 1, 1, &buf, 1, NULL, 0);
+	float px[2 * 4 * 4];
+	REQUIRE(s_read(out, 2, 4, px));
+	REQUIRE(s_expect_texel(px, 2, 0, 0, 3, 2, 1, 40));
+	REQUIRE(s_expect_texel(px, 2, 1, 0, -5, 60, 7, 0));
+	REQUIRE(s_expect_texel(px, 2, 0, 1, 2, 4, 6, 5));
+	REQUIRE(s_expect_texel(px, 2, 1, 1, -6, 4, 28, 0));
+	REQUIRE(s_expect_texel(px, 2, 0, 2, 7, 9, 4, 4));
+	REQUIRE(s_expect_texel(px, 2, 1, 2, -6, 6, 9, 0));
+	REQUIRE(s_expect_texel(px, 2, 0, 3, 1, 2, 3, 4));
+	REQUIRE(s_expect_texel(px, 2, 1, 3, 3, -9, 17, 0));
+	cf_destroy_material(m);
+	cf_destroy_compute_shader(cs_fill);
+	cf_destroy_compute_shader(cs);
+	cf_destroy_compute_shader(cs_unpack);
+	cf_destroy_storage_buffer(buf);
+	cf_destroy_canvas(out);
+	return true;
+}
+
 TEST_CASE(test_compute_image_read_modify_write)
 {
 	if (!test_make_app(64, 64)) return true;
@@ -748,6 +830,7 @@ TEST_SUITE(test_compute)
 	RUN_TEST_CASE(test_compute_buffer_scatter);
 	RUN_TEST_CASE(test_compute_buffer_uvec2_and_float);
 	RUN_TEST_CASE(test_compute_struct_buffer_read);
+	RUN_TEST_CASE(test_compute_buffer_partial_writes);
 	RUN_TEST_CASE(test_compute_image_read_modify_write);
 	RUN_TEST_CASE(test_compute_uniforms_and_texture);
 	RUN_TEST_CASE(test_compute_two_sites_and_builtins);

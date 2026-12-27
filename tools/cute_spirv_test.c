@@ -2010,6 +2010,46 @@ static void test_emitters(void)
 		}
 		cspv_free(&r);
 	}
+	// Storage buffers are raw in HLSL: SDL_GPU's D3D12 driver binds R32_TYPELESS views, which a
+	// structured buffer reads as garbage. Members sit at their std430 byte offsets.
+	{
+		CSPV_Result r = s_emit_all(CSPV_STAGE_COMPUTE,
+			"struct Item { vec3 a; float b; ivec2 c; uint d; };\n"
+			"layout(local_size_x = 1) in;\n"
+			"layout(std430, set = 0, binding = 0) readonly buffer Src { Item src[]; };\n"
+			"layout(std430, set = 1, binding = 0) buffer Dst { Item data[]; } u_dst;\n"
+			"void main() {\n"
+			"	uint i = gl_GlobalInvocationID.x;\n"
+			"	u_dst.data[i] = src[i];\n"
+			"	u_dst.data[i].c.y = 1;\n"
+			"	atomicAdd(u_dst.data[i].d, 1u);\n"
+			"}\n");
+		if (r.success) {
+			CHECK(strstr(r.hlsl, "StructuredBuffer") == NULL);
+			CHECK(strstr(r.hlsl, "\nByteAddressBuffer src : register(t0, space0);") != NULL);
+			CHECK(strstr(r.hlsl, "\nRWByteAddressBuffer u_dst_data : register(u0, space1);") != NULL);
+			CHECK(strstr(r.hlsl, "uint a = i * 32;") != NULL);
+			CHECK(strstr(r.hlsl, "v.a = asfloat(src.Load3(a + 0)); v.b = asfloat(src.Load(a + 12)); v.c = asint(src.Load2(a + 16)); v.d = (src.Load(a + 24));") != NULL);
+			CHECK(strstr(r.hlsl, "cf_st_u_dst_data(i, cf_ld_src(i))") != NULL);
+			CHECK(strstr(r.hlsl, "cf_store(u_dst_data, (uint)(i) * 32 + 20, ") != NULL);
+			CHECK(strstr(r.hlsl, "u_dst_data.InterlockedAdd((uint)(i) * 32 + 24, 1u)") != NULL);
+		}
+		cspv_free(&r);
+	}
+	// A loaded element is a value, so it cannot be an out/inout argument in HLSL.
+	{
+		CSPV_Options opts;
+		memset(&opts, 0, sizeof(opts));
+		opts.emit_hlsl = true;
+		CSPV_Result r = cspv_compile_ex(
+			"layout(local_size_x = 1) in;\n"
+			"layout(std430, set = 1, binding = 0) buffer Dst { float data[]; };\n"
+			"void bump(inout float x) { x += 1.0; }\n"
+			"void main() { bump(data[0]); }\n", CSPV_STAGE_COMPUTE, &opts);
+		CHECK(!r.success);
+		CHECK(r.error_message && strstr(r.error_message, "out/inout") != NULL);
+		cspv_free(&r);
+	}
 	// Struct-typed ternaries lower to cf_select_<name> in HLSL (FXC's ?: only
 	// accepts numeric operands, error X3020); MSL keeps the plain ternary.
 	{

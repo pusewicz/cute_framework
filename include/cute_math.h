@@ -165,14 +165,7 @@ extern "C" {
  *           The C++ API uses `V2(x, y)`.
  * @related  CF_V2 cf_add cf_sub cf_dot cf_mul_v2_f cf_div_v2_f
  */
-typedef struct CF_V2
-{
-	/* @member The x component. */
-	float x;
-
-	/* @member The y component. */
-	float y;
-} CF_V2;
+typedef float CF_V2 __attribute__((ext_vector_type(2), aligned(4)));
 // @end
 
 /**
@@ -185,7 +178,7 @@ typedef struct CF_V2
 #undef cf_v2
 // We implement cf_v2 in this odd way to 100% for sure force-inline a static initializer. This ensures
 // boosted debug performance by inlining the constructor/initializer code no matter what. These expand to
-// { x, y } in C++ and (CF_V2){ .x = a, .y = b } in C, and also support "splatting": cf_v2(a) == { a, a }.
+// { x, y } in C++ and (CF_V2){ a, b } in C, and also support "splatting": cf_v2(a) == { a, a }.
 #define CF_EXPAND(x) x
 #define _CF_V2_SELECT(_1, _2, NAME, ...) NAME
 #ifdef __cplusplus
@@ -194,8 +187,8 @@ typedef struct CF_V2
 #	define cf_v2(...) CF_EXPAND(_CF_V2_SELECT(__VA_ARGS__, _CF_V2_2, _CF_V2_1)(__VA_ARGS__))
 #	define V2 cf_v2
 #else
-#	define _CF_V2_1(a) ((CF_V2){ .x = (a), .y = (a) })
-#	define _CF_V2_2(a, b) ((CF_V2){ .x = (a), .y = (b) })
+#	define _CF_V2_1(a) ((CF_V2){ (a), (a) })
+#	define _CF_V2_2(a, b) ((CF_V2){ (a), (b) })
 #	define cf_v2(...) CF_EXPAND(_CF_V2_SELECT(__VA_ARGS__, _CF_V2_2, _CF_V2_1)(__VA_ARGS__))
 #endif
 
@@ -327,6 +320,7 @@ typedef struct CF_Raycast
  * @brief    A circle.
  * @related  cf_ray_to_circle cf_circle_to_circle cf_circle_to_aabb cf_circle_to_capsule cf_circle_to_poly cf_circle_to_circle_manifold cf_circle_to_aabb_manifold cf_circle_to_capsule_manifold cf_circle_to_poly_manifold
  */
+#pragma pack(push, 4)
 typedef struct CF_Circle
 {
 	/* @member Position. */
@@ -335,6 +329,7 @@ typedef struct CF_Circle
 	/* @member Radius. */
 	float r;
 } CF_Circle;
+#pragma pack(pop)
 // @end
 
 /**
@@ -406,6 +401,7 @@ typedef struct CF_Poly
  * @remarks  It's like a shrink-wrap of 2 circles connected by a rod.
  * @related  CF_Capsule cf_circle_to_capsule cf_aabb_to_capsule cf_capsule_to_capsule cf_capsule_to_poly cf_ray_to_capsule cf_circle_to_capsule_manifold cf_aabb_to_capsule_manifold cf_capsule_to_capsule_manifold cf_capsule_to_poly_manifold
  */
+#pragma pack(push, 4)
 typedef struct CF_Capsule
 {
 	/* @member The center of one end-cap. */
@@ -417,6 +413,7 @@ typedef struct CF_Capsule
 	/* @member The radius about the rod defined from `a` to `b`. */
 	float r;
 } CF_Capsule;
+#pragma pack(pop)
 // @end
 
 /**
@@ -3813,25 +3810,6 @@ CF_INLINE bool cast_ray(CF_Ray A, const void* B, CF_ShapeType typeB, CF_Raycast*
 
 }
 
-CF_INLINE Cute::v2 operator+(Cute::v2 a, Cute::v2 b) { return V2(a.x + b.x, a.y + b.y); }
-CF_INLINE Cute::v2 operator-(Cute::v2 a, Cute::v2 b) { return V2(a.x - b.x, a.y - b.y); }
-CF_INLINE Cute::v2& operator+=(Cute::v2& a, Cute::v2 b) { return a = a + b; }
-CF_INLINE Cute::v2& operator-=(Cute::v2& a, Cute::v2 b) { return a = a - b; }
-CF_INLINE Cute::v2 operator*(Cute::v2 a, float b) { return V2(a.x * b, a.y * b); }
-CF_INLINE Cute::v2 operator*(float a, Cute::v2 b) { return V2(a * b.x, a * b.y); }
-CF_INLINE Cute::v2 operator*(Cute::v2 a, Cute::v2 b) { return V2(a.x * b.x, a.y * b.y); }
-CF_INLINE Cute::v2& operator*=(Cute::v2& a, float b) { return a = a * b; }
-CF_INLINE Cute::v2& operator*=(float a, Cute::v2& b) { return b = a * b; }
-CF_INLINE Cute::v2& operator*=(Cute::v2& a, Cute::v2 b) { return a = a * b; }
-CF_INLINE Cute::v2 operator/(Cute::v2 a, float b) { return V2(a.x / b, a.y / b); }
-CF_INLINE Cute::v2 operator/(Cute::v2 a, Cute::v2 b) { return V2(a.x / b.x, a.y / b.y); }
-CF_INLINE Cute::v2& operator/=(Cute::v2& a, float b) { return a = a / b; }
-CF_INLINE Cute::v2& operator/=(Cute::v2& a, Cute::v2 b) { return a = a / b; }
-CF_INLINE Cute::v2 operator-(Cute::v2 a) { return V2(-a.x, -a.y); }
-CF_INLINE int operator<(Cute::v2 a, Cute::v2 b) { return a.x < b.x&& a.y < b.y; }
-CF_INLINE int operator>(Cute::v2 a, Cute::v2 b) { return a.x > b.x && a.y > b.y; }
-CF_INLINE int operator<=(Cute::v2 a, Cute::v2 b) { return a.x <= b.x && a.y <= b.y; }
-CF_INLINE int operator>=(Cute::v2 a, Cute::v2 b) { return a.x >= b.x && a.y >= b.y; }
 CF_INLINE bool operator==(CF_Rect a, CF_Rect b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; }
 
 #endif // CF_CPP
