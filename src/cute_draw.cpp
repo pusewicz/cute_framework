@@ -2731,7 +2731,7 @@ static void s_draw_custom_shape(CF_CustomShape shape, CF_Aabb bounds, float stro
 	g.box[1] = V2(mx.x, mn.y);
 	g.box[2] = mx;
 	g.box[3] = V2(mn.x, mx.y);
-	float* dst = &g.shape[0].x;
+	float* dst = (float*)&g.shape[0];
 	CF_MEMSET(dst, 0, sizeof(float) * 16);
 	if (params && param_count > 0) {
 		CF_MEMCPY(dst, params, sizeof(float) * cf_min(param_count, 16));
