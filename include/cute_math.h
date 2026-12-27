@@ -320,6 +320,7 @@ typedef struct CF_Raycast
  * @brief    A circle.
  * @related  cf_ray_to_circle cf_circle_to_circle cf_circle_to_aabb cf_circle_to_capsule cf_circle_to_poly cf_circle_to_circle_manifold cf_circle_to_aabb_manifold cf_circle_to_capsule_manifold cf_circle_to_poly_manifold
  */
+#pragma pack(push, 4)
 typedef struct CF_Circle
 {
 	/* @member Position. */
@@ -328,6 +329,7 @@ typedef struct CF_Circle
 	/* @member Radius. */
 	float r;
 } CF_Circle;
+#pragma pack(pop)
 // @end
 
 /**
@@ -399,6 +401,7 @@ typedef struct CF_Poly
  * @remarks  It's like a shrink-wrap of 2 circles connected by a rod.
  * @related  CF_Capsule cf_circle_to_capsule cf_aabb_to_capsule cf_capsule_to_capsule cf_capsule_to_poly cf_ray_to_capsule cf_circle_to_capsule_manifold cf_aabb_to_capsule_manifold cf_capsule_to_capsule_manifold cf_capsule_to_poly_manifold
  */
+#pragma pack(push, 4)
 typedef struct CF_Capsule
 {
 	/* @member The center of one end-cap. */
@@ -410,6 +413,7 @@ typedef struct CF_Capsule
 	/* @member The radius about the rod defined from `a` to `b`. */
 	float r;
 } CF_Capsule;
+#pragma pack(pop)
 // @end
 
 /**
